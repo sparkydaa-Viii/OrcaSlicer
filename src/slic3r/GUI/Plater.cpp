@@ -5961,9 +5961,9 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
                     else if (en_3mf_file_type == En3mfType::From_BBS) {
                         // No OrcaSlicer tag - check Bambu/Application version
                         Semver orca_tag_start_version(2, 3, 2);
-                        if (file_version < orca_tag_start_version) {
-                            // Compatible old version (before OrcaSlicer tagging was introduced in 2.3.2).
-                            // Any version prior to 2.3.2 is older than the current one, no version warnings needed.
+                        if (file_version <= orca_tag_start_version) {
+                            // Compatible old version (before OrcaSlicer tagging was introduced after 2.3.2).
+                            // Any version prior or equal to 2.3.2 is older than the current one, no version warnings needed.
                             // Still apply migration fixes for known old versions.
                             if (load_config && (file_version == Semver("2.3.1-alpha"))) {
                                 if (!config_loaded.opt_string("sparse_infill_rotate_template").empty()) {
