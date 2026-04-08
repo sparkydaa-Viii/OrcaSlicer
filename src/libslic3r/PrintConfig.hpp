@@ -156,6 +156,53 @@ enum class SlicingMode
     CloseHoles,
 };
 
+enum class BeltShearMode
+{
+    None,       // No shear on this axis
+    PosCot,     // += cot(α)
+    NegCot,     // -= cot(α)
+    PosTan,     // += tan(α)
+    NegTan,     // -= tan(α)
+};
+
+enum class BeltScaleMode
+{
+    None,       // No scaling (factor = 1)
+    InvSin,     // 1/sin(α)
+    InvCos,     // 1/cos(α)
+    Sin,        // sin(α)
+    Cos,        // cos(α)
+};
+
+enum class BeltAxis
+{
+    X = 0,
+    Y = 1,
+    Z = 2,
+};
+
+enum class RemapAxis
+{
+    PosX = 0, PosY = 1, PosZ = 2,
+    NegX = 3, NegY = 4, NegZ = 5,
+    RevX = 6, RevY = 7, RevZ = 8,  // Reversed: max - pos
+};
+
+enum class BeltSupportFloorMode
+{
+    None,           // No belt floor awareness
+    GeneratorOnly,  // Only in tree support drop_nodes/contact_points
+    ClipOnly,       // Only post-processing clipping
+    Both,           // Both generator and clipping
+};
+
+enum class BeltSupportZOffsetMode
+{
+    None,           // Don't apply global_z_offset to support layers
+    Unconditional,  // Apply to all support layers
+    RaftOnly,       // Only apply to raft layers
+};
+
 enum SupportMaterialPattern {
     smpDefault,
     smpRectilinear, smpRectilinearGrid, smpHoneycomb,
@@ -499,6 +546,12 @@ CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(NoiseType)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(InfillPattern)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(IroningType)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(SlicingMode)
+CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(BeltShearMode)
+CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(BeltScaleMode)
+CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(BeltAxis)
+CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(RemapAxis)
+CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(BeltSupportFloorMode)
+CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(BeltSupportZOffsetMode)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(SupportMaterialPattern)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(SupportMaterialStyle)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(SupportMaterialInterfacePattern)
@@ -1409,6 +1462,47 @@ PRINT_CONFIG_CLASS_DERIVED_DEFINE(
     PrintConfig,
     (MachineEnvelopeConfig, GCodeConfig),
 
+    // Build plate tilt for off-axis gravity support generation (printer-level setting).
+    ((ConfigOptionFloat,               build_plate_tilt_x))
+    ((ConfigOptionFloat,               build_plate_tilt_y))
+    // Belt printer settings (printer-level).
+    ((ConfigOptionBool,                belt_printer))
+    ((ConfigOptionFloat,               belt_printer_angle))
+    ((ConfigOptionBool,                belt_printer_infinite_y))
+    ((ConfigOptionEnum<BeltShearMode>,  belt_shear_x))
+    ((ConfigOptionFloat,                belt_shear_x_angle))
+    ((ConfigOptionEnum<BeltAxis>,       belt_shear_x_from))
+    ((ConfigOptionBool,                 belt_shear_x_global))
+    ((ConfigOptionEnum<BeltShearMode>,  belt_shear_y))
+    ((ConfigOptionFloat,                belt_shear_y_angle))
+    ((ConfigOptionEnum<BeltAxis>,       belt_shear_y_from))
+    ((ConfigOptionBool,                 belt_shear_y_global))
+    ((ConfigOptionEnum<BeltShearMode>,  belt_shear_z))
+    ((ConfigOptionFloat,                belt_shear_z_angle))
+    ((ConfigOptionEnum<BeltAxis>,       belt_shear_z_from))
+    ((ConfigOptionBool,                 belt_shear_z_global))
+    ((ConfigOptionEnum<BeltScaleMode>,  belt_scale_x))
+    ((ConfigOptionFloat,                belt_scale_x_angle))
+    ((ConfigOptionEnum<BeltScaleMode>,  belt_scale_y))
+    ((ConfigOptionFloat,                belt_scale_y_angle))
+    ((ConfigOptionEnum<BeltScaleMode>,  belt_scale_z))
+    ((ConfigOptionFloat,                belt_scale_z_angle))
+    ((ConfigOptionEnum<RemapAxis>,  preslice_remap_x))
+    ((ConfigOptionEnum<RemapAxis>,  preslice_remap_y))
+    ((ConfigOptionEnum<RemapAxis>,  preslice_remap_z))
+    ((ConfigOptionEnum<RemapAxis>,  gcode_remap_x))
+    ((ConfigOptionEnum<RemapAxis>,  gcode_remap_y))
+    ((ConfigOptionEnum<RemapAxis>,  gcode_remap_z))
+    ((ConfigOptionBool,                 gcode_back_transform))
+    ((ConfigOptionBool,                 belt_origin_snap_x))
+    ((ConfigOptionFloat,                belt_origin_offset_x))
+    ((ConfigOptionBool,                 belt_origin_snap_y))
+    ((ConfigOptionFloat,                belt_origin_offset_y))
+    ((ConfigOptionBool,                 belt_origin_snap_z))
+    ((ConfigOptionFloat,                belt_origin_offset_z))
+    ((ConfigOptionFloat,                          belt_support_floor_offset))
+    ((ConfigOptionEnum<BeltSupportFloorMode>,     belt_support_floor_mode))
+    ((ConfigOptionEnum<BeltSupportZOffsetMode>,   belt_support_z_offset_mode))
     //BBS
     ((ConfigOptionInts,               additional_cooling_fan_speed))
     ((ConfigOptionBool,               reduce_crossing_wall))

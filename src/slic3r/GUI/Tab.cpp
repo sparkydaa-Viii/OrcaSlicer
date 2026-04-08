@@ -4383,6 +4383,97 @@ void TabPrinter::build_fff()
         //option.opt.full_width = true;
         //optgroup->append_single_option_line(option);
         optgroup->append_single_option_line("disable_m73", "printer_basic_information_advanced#disable-set-remaining-print-time");
+        optgroup->append_single_option_line("build_plate_tilt_x");
+        optgroup->append_single_option_line("build_plate_tilt_y");
+        optgroup->append_single_option_line("belt_printer");
+        optgroup->append_single_option_line("belt_printer_angle");
+        optgroup->append_single_option_line("belt_printer_infinite_y");
+        // Per-axis shear: group mode + angle + source on one row per axis
+        {
+            Line line = { L("Mesh shear X"), L("Shear applied to the X axis before slicing") };
+            line.append_option(optgroup->get_option("belt_shear_x"));
+            line.append_option(optgroup->get_option("belt_shear_x_angle"));
+            line.append_option(optgroup->get_option("belt_shear_x_from"));
+            line.append_option(optgroup->get_option("belt_shear_x_global"));
+            optgroup->append_line(line);
+        }
+        {
+            Line line = { L("Mesh shear Y"), L("Shear applied to the Y axis before slicing") };
+            line.append_option(optgroup->get_option("belt_shear_y"));
+            line.append_option(optgroup->get_option("belt_shear_y_angle"));
+            line.append_option(optgroup->get_option("belt_shear_y_from"));
+            line.append_option(optgroup->get_option("belt_shear_y_global"));
+            optgroup->append_line(line);
+        }
+        {
+            Line line = { L("Mesh shear Z"), L("Shear applied to the Z axis before slicing") };
+            line.append_option(optgroup->get_option("belt_shear_z"));
+            line.append_option(optgroup->get_option("belt_shear_z_angle"));
+            line.append_option(optgroup->get_option("belt_shear_z_from"));
+            line.append_option(optgroup->get_option("belt_shear_z_global"));
+            optgroup->append_line(line);
+        }
+        {
+            Line line = { L("Mesh scale X"), L("Scale applied to the X axis before slicing") };
+            line.append_option(optgroup->get_option("belt_scale_x"));
+            line.append_option(optgroup->get_option("belt_scale_x_angle"));
+            optgroup->append_line(line);
+        }
+        {
+            Line line = { L("Mesh scale Y"), L("Scale applied to the Y axis before slicing") };
+            line.append_option(optgroup->get_option("belt_scale_y"));
+            line.append_option(optgroup->get_option("belt_scale_y_angle"));
+            optgroup->append_line(line);
+        }
+        {
+            Line line = { L("Mesh scale Z"), L("Scale applied to the Z axis before slicing") };
+            line.append_option(optgroup->get_option("belt_scale_z"));
+            line.append_option(optgroup->get_option("belt_scale_z_angle"));
+            optgroup->append_line(line);
+        }
+        {
+            Line line = { L("Pre-slice axis remap"),
+                          L("Remap model axes before slicing so the slicer's coordinate system matches "
+                            "the physical bed orientation. For belt printers whose bed is NOT in the XY plane, "
+                            "use this to swap axes so layers are stacked in the correct physical direction.") };
+            line.append_option(optgroup->get_option("preslice_remap_x"));
+            line.append_option(optgroup->get_option("preslice_remap_y"));
+            line.append_option(optgroup->get_option("preslice_remap_z"));
+            optgroup->append_line(line);
+        }
+        {
+            Line line = { L("G-code axis remap (post-slice)"), L("Remap slicing-frame axes to machine axes in G-code output. Applied AFTER slicing, during G-code generation.") };
+            line.append_option(optgroup->get_option("gcode_remap_x"));
+            line.append_option(optgroup->get_option("gcode_remap_y"));
+            line.append_option(optgroup->get_option("gcode_remap_z"));
+            optgroup->append_line(line);
+        }
+        optgroup->append_single_option_line("gcode_back_transform");
+        {
+            Line line = { L("Origin snap X"), L("Snap object bbox min X to offset in G-code output") };
+            line.append_option(optgroup->get_option("belt_origin_snap_x"));
+            line.append_option(optgroup->get_option("belt_origin_offset_x"));
+            optgroup->append_line(line);
+        }
+        {
+            Line line = { L("Origin snap Y"), L("Snap object bbox min Y to offset in G-code output") };
+            line.append_option(optgroup->get_option("belt_origin_snap_y"));
+            line.append_option(optgroup->get_option("belt_origin_offset_y"));
+            optgroup->append_line(line);
+        }
+        {
+            Line line = { L("Origin snap Z"), L("Snap object bbox min Z to offset in G-code output") };
+            line.append_option(optgroup->get_option("belt_origin_snap_z"));
+            line.append_option(optgroup->get_option("belt_origin_offset_z"));
+            optgroup->append_line(line);
+        }
+        {
+            Line line = { L("Support floor"), L("Belt floor awareness for support generation and clipping") };
+            line.append_option(optgroup->get_option("belt_support_floor_mode"));
+            line.append_option(optgroup->get_option("belt_support_floor_offset"));
+            line.append_option(optgroup->get_option("belt_support_z_offset_mode"));
+            optgroup->append_line(line);
+        }
         option = optgroup->get_option("thumbnails");
         option.opt.full_width = true;
         optgroup->append_single_option_line(option, "printer_basic_information_advanced#g-code-thumbnails");
@@ -5223,6 +5314,51 @@ void TabPrinter::toggle_options()
 
         auto gcf = m_config->option<ConfigOptionEnum<GCodeFlavor>>("gcode_flavor")->value;
         toggle_line("enable_power_loss_recovery", is_BBL_printer || gcf == gcfMarlinFirmware);
+
+        // Belt printer: show belt-specific settings only when belt_printer is enabled.
+        bool is_belt = m_config->opt_bool("belt_printer");
+        toggle_line("belt_printer_angle", is_belt);
+        toggle_line("belt_printer_infinite_y", is_belt);
+        for (auto el : {"belt_shear_x", "belt_shear_y", "belt_shear_z",
+                        "belt_scale_x", "belt_scale_y", "belt_scale_z",
+                        "belt_origin_snap_x", "belt_origin_snap_y", "belt_origin_snap_z"})
+            toggle_line(el, is_belt);
+
+        // Remap options: visible when belt mode is on OR when UI is in developer mode.
+        bool show_remap = is_belt || (m_mode >= comDevelop);
+        for (auto el : {"preslice_remap_x", "gcode_remap_x", "gcode_back_transform"})
+            toggle_line(el, show_remap);
+
+        // Gray out angle/from sub-options when their parent shear/scale mode is None.
+        auto sx = m_config->option<ConfigOptionEnum<BeltShearMode>>("belt_shear_x")->value;
+        toggle_option("belt_shear_x_angle",  is_belt && sx != BeltShearMode::None);
+        toggle_option("belt_shear_x_from",   is_belt && sx != BeltShearMode::None);
+        toggle_option("belt_shear_x_global", is_belt && sx != BeltShearMode::None);
+
+        auto sy = m_config->option<ConfigOptionEnum<BeltShearMode>>("belt_shear_y")->value;
+        toggle_option("belt_shear_y_angle",  is_belt && sy != BeltShearMode::None);
+        toggle_option("belt_shear_y_from",   is_belt && sy != BeltShearMode::None);
+        toggle_option("belt_shear_y_global", is_belt && sy != BeltShearMode::None);
+
+        auto sz = m_config->option<ConfigOptionEnum<BeltShearMode>>("belt_shear_z")->value;
+        toggle_option("belt_shear_z_angle",  is_belt && sz != BeltShearMode::None);
+        toggle_option("belt_shear_z_from",   is_belt && sz != BeltShearMode::None);
+        toggle_option("belt_shear_z_global", is_belt && sz != BeltShearMode::None);
+
+        auto scx = m_config->option<ConfigOptionEnum<BeltScaleMode>>("belt_scale_x")->value;
+        toggle_option("belt_scale_x_angle", is_belt && scx != BeltScaleMode::None);
+
+        auto scy = m_config->option<ConfigOptionEnum<BeltScaleMode>>("belt_scale_y")->value;
+        toggle_option("belt_scale_y_angle", is_belt && scy != BeltScaleMode::None);
+
+        auto scz = m_config->option<ConfigOptionEnum<BeltScaleMode>>("belt_scale_z")->value;
+        toggle_option("belt_scale_z_angle", is_belt && scz != BeltScaleMode::None);
+
+        toggle_option("belt_origin_offset_x", is_belt && m_config->opt_bool("belt_origin_snap_x"));
+        toggle_option("belt_origin_offset_y", is_belt && m_config->opt_bool("belt_origin_snap_y"));
+        toggle_option("belt_origin_offset_z", is_belt && m_config->opt_bool("belt_origin_snap_z"));
+
+        toggle_line("belt_support_floor_mode", is_belt);
     }
     
 
@@ -5392,6 +5528,23 @@ void TabPrinter::update_fff()
     if (m_use_silent_mode != m_config->opt_bool("silent_mode"))	{
         m_rebuild_kinematics_page = true;
         m_use_silent_mode = m_config->opt_bool("silent_mode");
+    }
+
+    // Belt printer: auto-sync build_plate_tilt_x to belt_printer_angle when belt mode is active.
+    // When belt mode is off, reset build_plate_tilt_x to 0 if it was set by belt mode.
+    if (m_config->opt_bool("belt_printer")) {
+        double belt_angle = m_config->opt_float("belt_printer_angle");
+        if (m_config->opt_float("build_plate_tilt_x") != belt_angle) {
+            m_config->set_key_value("build_plate_tilt_x", new ConfigOptionFloat(belt_angle));
+        }
+    } else {
+        // Only reset if build_plate_tilt_x matches a typical belt angle (was set by auto-sync).
+        // Avoid clobbering a manually-set tilt value for non-belt tilted printers.
+        double current_tilt = m_config->opt_float("build_plate_tilt_x");
+        double belt_angle = m_config->opt_float("belt_printer_angle");
+        if (current_tilt != 0. && std::abs(current_tilt - belt_angle) < 0.01) {
+            m_config->set_key_value("build_plate_tilt_x", new ConfigOptionFloat(0.));
+        }
     }
 
     toggle_options();

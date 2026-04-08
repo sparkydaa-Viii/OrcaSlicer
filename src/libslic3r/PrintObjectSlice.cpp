@@ -1,4 +1,5 @@
 #include <boost/log/trivial.hpp>
+#include <limits>
 
 #include <tbb/parallel_for.h>
 
@@ -8,6 +9,9 @@
 #include "Layer.hpp"
 #include "MultiMaterialSegmentation.hpp"
 #include "Print.hpp"
+#include "BeltTransform.hpp"
+#include "BeltSliceStrategy.hpp"
+#include "Geometry.hpp"
 //BBS
 #include "ShortestPath.hpp"
 #include "libslic3r/Feature/Interlocking/InterlockingGenerator.hpp"
@@ -124,7 +128,8 @@ static std::vector<VolumeSlices> slice_volumes_inner(
     ModelVolumePtrs                                           model_volumes,
     const std::vector<PrintObjectRegions::LayerRangeRegions> &layer_ranges,
     const std::vector<float>                                 &zs,
-    const std::function<void()>                              &throw_on_cancel_callback)
+    const std::function<void()>                              &throw_on_cancel_callback,
+    double                                                   *out_belt_min_z = nullptr)
 {
     model_volumes_sort_by_id(model_volumes);
 
@@ -139,6 +144,32 @@ static std::vector<VolumeSlices> slice_volumes_inner(
     params_base.closing_radius = print_object_config.slice_closing_radius.value;
     params_base.extra_offset   = 0;
     params_base.trafo          = object_trafo;
+    // Standalone pre-slice axis remap (works without belt mode).
+    bool has_remap = BeltTransformPipeline::has_preslice_remap(print_config);
+    if (has_remap)
+        params_base.trafo = BeltTransformPipeline::build_preslice_remap(print_config) * params_base.trafo;
+    {
+        // Belt-specific transforms (shear, scale, z-shift) via strategy.
+        auto belt_strategy = BeltSliceStrategy::create(print_config);
+        if (belt_strategy)
+            belt_strategy->apply_to_trafo(params_base.trafo, model_volumes, has_remap, out_belt_min_z);
+    }
+    // If only remap (no belt), still need z-shift detection.
+    if (has_remap && !print_config.belt_printer.value) {
+        double min_z = std::numeric_limits<double>::max();
+        for (const ModelVolume *mv : model_volumes) {
+            if (!mv->is_model_part()) continue;
+            for (const stl_vertex &v : mv->mesh().its.vertices) {
+                Vec3d pt = params_base.trafo * v.cast<double>();
+                min_z = std::min(min_z, pt.z());
+            }
+        }
+        if (min_z < 0. && min_z != std::numeric_limits<double>::max()) {
+            Transform3d z_shift = Transform3d::Identity();
+            z_shift.matrix()(2, 3) = -min_z;
+            params_base.trafo = z_shift * params_base.trafo;
+        }
+    }
     //BBS: 0.0025mm is safe enough to simplify the data to speed slicing up for high-resolution model.
     //Also has on influence on arc fitting which has default resolution 0.0125mm.
     params_base.resolution = print_config.resolution <= 0.001 ? 0.0f : 0.0025;
@@ -800,6 +831,34 @@ void PrintObject::slice()
     m_layers = new_layers(this, generate_object_layers(m_slicing_params, layer_height_profile, m_config.precise_z_height.value));
     this->slice_volumes();
     m_print->throw_if_canceled();
+
+    // Belt floor Z-shift: where is the belt surface in final slicer space?
+    //
+    // The belt surface is at model_Y=0 (XZ belt plane). After the full
+    // pipeline (trafo_centered → pre_remap → shear → z_shift), the belt
+    // surface equation in slicer space is:
+    //   Z_belt = sf * from_axis + belt_surface_z_centered + z_shift_val
+    //
+    // belt_surface_z_centered = remapped_bbox.min.z() (the Z position of
+    //   the belt surface in centered-pre-shear slicer space, which is 0
+    //   without pre-remap but nonzero when e.g. Y↔Z swap shifts the belt
+    //   surface away from Z=0 by the centering offset).
+    //
+    // z_shift_val = max(0, -m_belt_min_z) (lifts mesh above Z=0).
+    //
+    // So: belt_floor_z_shift = remapped_bb.min.z() + z_shift_val
+    if (std::abs(m_slicing_params.belt_floor_shear_factor) > EPSILON) {
+        double z_shift_val = (m_belt_min_z < 0.) ? -m_belt_min_z : 0.;
+        // With pre-remap, the belt surface (model_Y=0) may not be at Z=0 in
+        // centered slicer space — add the remapped bbox min Z to compensate.
+        // Without pre-remap, the belt surface IS at Z=0 and bb.min.z() is
+        // already folded into m_belt_min_z, so use 0.
+        const auto &pcfg = this->print()->config();
+        double belt_surface_z = BeltTransformPipeline::has_preslice_remap(pcfg)
+            ? BeltTransformPipeline::remap_bbox(*this->model_object(), pcfg).min.z() : 0.;
+        m_slicing_params.belt_floor_z_shift = belt_surface_z + z_shift_val;
+    }
+
     int firstLayerReplacedBy = 0;
 
 #if 0
@@ -837,6 +896,76 @@ void PrintObject::slice()
         });
     if (m_layers.empty())
         throw Slic3r::SlicingError(L("No layers were detected. You might want to repair your STL file(s) or check their size or thickness and retry.\n"));
+
+    // Belt printer global mode: offset all layer Z values so objects at
+    // different bed positions print at different heights on the tilted belt.
+    // This is a post-slicing adjustment — the sliced geometry is identical
+    // regardless of global mode, only the output Z coordinates change.
+    {
+        const auto &pcfg = this->print()->config();
+        BOOST_LOG_TRIVIAL(warning) << "Belt global check: belt_printer=" << pcfg.belt_printer.value
+            << " belt_shear_z=" << int(pcfg.belt_shear_z.value)
+            << " belt_shear_z_global=" << pcfg.belt_shear_z_global.value
+            << " object=" << this->model_object()->name;
+        if (pcfg.belt_printer.value) {
+
+            Point inst_shift = this->instances().empty() ? Point(0, 0)
+                : this->instances().front().shift - this->center_offset();
+            BOOST_LOG_TRIVIAL(warning) << "Belt global: object " << this->model_object()->name
+                << " instances=" << this->instances().size()
+                << " shift=(" << unscale<double>(inst_shift.x()) << ", " << unscale<double>(inst_shift.y()) << ")";
+            double global_z_offset = 0.;
+
+            struct GAxis { BeltShearMode mode; double angle; int from; bool global; };
+            GAxis gaxes[3] = {
+                { pcfg.belt_shear_x.value, pcfg.belt_shear_x_angle.value, int(pcfg.belt_shear_x_from.value), pcfg.belt_shear_x_global.value },
+                { pcfg.belt_shear_y.value, pcfg.belt_shear_y_angle.value, int(pcfg.belt_shear_y_from.value), pcfg.belt_shear_y_global.value },
+                { pcfg.belt_shear_z.value, pcfg.belt_shear_z_angle.value, int(pcfg.belt_shear_z_from.value), pcfg.belt_shear_z_global.value },
+            };
+
+            // Only the Z-row shear contributes a Z offset from global mode.
+            // (X/Y row shears with global would offset X/Y, not Z — not useful here.)
+            // Offsets are RELATIVE: we subtract the minimum shift across all
+            // PrintObjects so the lowest-positioned object stays at Z=0.
+            const auto &za = gaxes[2]; // Z row
+            if (za.global && za.mode != BeltShearMode::None && za.from < 2) {
+                double factor = BeltTransformPipeline::compute_shear_factor(za.mode, za.angle);
+                // The global Z offset accounts for the instance's position-
+                // dependent shear contribution.  m_belt_min_z is the minimum Z
+                // of the mesh after pre_remap + shear + trafo_centered, which
+                // includes the centering offset on the remapped Z axis.
+                // Subtract the belt surface's centered Z position so we get
+                // only the shear-induced contribution (same correction as the
+                // belt_floor_z_shift fix).
+                double belt_surface_z = BeltTransformPipeline::has_preslice_remap(pcfg)
+                    ? BeltTransformPipeline::remap_bbox(*this->model_object(), pcfg).min.z() : 0.;
+                double shear_min_z = m_belt_min_z - belt_surface_z;
+                Point phys = inst_shift; // already has center_offset subtracted
+                double center_on_axis = (za.from == 0) ? unscale<double>(phys.x()) : unscale<double>(phys.y());
+                global_z_offset += center_on_axis * factor + shear_min_z;
+            }
+
+            BOOST_LOG_TRIVIAL(warning) << "Belt global: z_offset=" << global_z_offset
+                << " za.global=" << za.global << " za.mode=" << int(za.mode) << " za.from=" << za.from
+                << " (relative to min across " << this->print()->objects().size() << " objects)";
+            m_belt_global_z_offset = global_z_offset;
+            if (std::abs(global_z_offset) > EPSILON) {
+                for (Layer *layer : m_layers)
+                    layer->print_z += global_z_offset;
+                // Keep belt floor clipping in sync with the shifted print_z
+                // values — the support generator sees globally-offset object
+                // layer print_z, so belt_floor_z_shift must match.
+                m_slicing_params.belt_floor_z_shift += global_z_offset;
+            }
+            if (!m_layers.empty()) {
+                BOOST_LOG_TRIVIAL(warning) << "Belt global: first_layer_z=" << m_layers.front()->print_z
+                    << " last_layer_z=" << m_layers.back()->print_z
+                    << " num_layers=" << m_layers.size()
+                    << " center_offset=(" << unscale<double>(m_center_offset.x())
+                    << ", " << unscale<double>(m_center_offset.y()) << ")";
+            }
+        }
+    }
 
     // BBS
     this->set_done(posSlice);
@@ -1142,7 +1271,8 @@ void PrintObject::slice_volumes()
     if (!slice_zs.empty()) {
         objSliceByVolume = slice_volumes_inner(
             print->config(), this->config(), this->trafo_centered(),
-            this->model_object()->volumes, m_shared_regions->layer_ranges, slice_zs, throw_on_cancel_callback);
+            this->model_object()->volumes, m_shared_regions->layer_ranges, slice_zs, throw_on_cancel_callback,
+            &m_belt_min_z);
     }
 
     //BBS: "model_part" volumes are grouded according to their connections
