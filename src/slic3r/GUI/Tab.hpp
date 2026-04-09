@@ -41,6 +41,7 @@
 #include "Widgets/RoundedRectangle.hpp"
 #include "Widgets/TextInput.hpp"
 #include "Widgets/CheckBox.hpp" // ORCA
+#include "Widgets/ComboBox.hpp"
 
 class TabCtrl;
 
@@ -588,6 +589,8 @@ public:
     void				set_custom_gcode(const t_config_option_key& opt_key, const std::string& value) override;
 };
 
+class IXexModesCtrl;
+
 class TabPrinter : public Tab
 {
 private:
@@ -602,6 +605,9 @@ private:
     std::vector<PageShp>			m_pages_sla;
 
     wxBoxSizer*         m_presets_sizer                 {nullptr};
+    IXexModesCtrl*      m_ixex_modes_ctrl               {nullptr};
+    ComboBox*           m_ixex_layout_combo             {nullptr};
+    ComboBox*           m_ixex_theme_combo              {nullptr};
 public:
 	ScalableButton*	m_reset_to_filament_color = nullptr;
 

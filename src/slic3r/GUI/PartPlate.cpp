@@ -3,6 +3,8 @@
 #include <numeric>
 #include <vector>
 #include <string>
+#include <sstream>
+#include <set>
 #include <regex>
 #include <future>
 #include <GL/glew.h>
@@ -363,6 +365,34 @@ std::vector<Vec2d> PartPlate::get_plate_wrapping_detection_area() const
     return std::vector<Vec2d>();
 }
 
+std::string PartPlate::get_ixex_mode() const
+{
+    if (m_config.has("ixex_parallel_mode")) {
+        auto* opt = m_config.option<ConfigOptionString>("ixex_parallel_mode");
+        if (opt && !opt->value.empty())
+            return opt->value;
+    }
+    return "primary";
+}
+
+void PartPlate::set_ixex_mode(const std::string& mode)
+{
+    if (mode.empty() || mode == "primary") {
+        m_config.erase("ixex_parallel_mode");
+    } else {
+        m_config.set_key_value("ixex_parallel_mode", new ConfigOptionString(mode));
+    }
+    update_slice_result_valid_state(false);
+    m_ixex_zones_mode_cache = "\x01"; // force zone rebuild
+}
+
+void PartPlate::reset_ixex_mode()
+{
+    m_config.erase("ixex_parallel_mode");
+    update_slice_result_valid_state(false);
+    m_ixex_zones_mode_cache = "\x01";
+}
+
 void PartPlate::set_spiral_vase_mode(bool spiral_mode, bool as_global)
 {
 	std::string key = "spiral_mode";
@@ -449,6 +479,477 @@ void PartPlate::calc_exclude_triangles(const ExPolygon &poly)
 
     if (!init_model_from_poly(m_exclude_triangles, poly, GROUND_Z))
 		BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ":Unable to create exclude triangles\n";
+}
+
+// Forward declaration (defined later in this file)
+static bool init_model_from_lines(GLModel &model, const Lines &lines, float z);
+
+void PartPlate::calc_ixex_zones()
+{
+    m_ixex_copy_zones.clear();
+    m_ixex_mirror_zones.clear();
+    // Clear blocking vectors at the top so early returns don't leave stale data.
+    m_ixex_secondary_zone_boxes.clear();
+    m_ixex_collision_zones.clear();
+    m_ixex_collision_overlay.clear();
+    m_ixex_margin_overlay.clear();
+    m_ixex_primary_zone_box = std::nullopt;
+
+    if (!wxGetApp().preset_bundle)
+        return;
+
+    const DynamicPrintConfig& printer_cfg = wxGetApp().preset_bundle->printers.get_edited_preset().config;
+    auto* is_ixex_opt = printer_cfg.option<ConfigOptionBool>("is_ixex");
+    if (!is_ixex_opt || !is_ixex_opt->value)
+        return;
+
+    // Per-plate mode takes priority over the process preset.
+    std::string active_mode = get_ixex_mode();
+    if (active_mode == "primary") {
+        const DynamicPrintConfig& process_cfg = wxGetApp().preset_bundle->prints.get_edited_preset().config;
+        auto* mode_opt = process_cfg.option<ConfigOptionString>("ixex_parallel_mode");
+        if (mode_opt && !mode_opt->value.empty())
+            active_mode = mode_opt->value;
+    }
+    if (active_mode == "primary" || active_mode.empty())
+        return;
+
+    // Grid dimensions and tool layout from printer config
+    auto* gantry_opt  = printer_cfg.option<ConfigOptionInt>("ixex_gantry_count");
+    auto* tpg_opt     = printer_cfg.option<ConfigOptionInt>("ixex_tools_per_gantry");
+    auto* layout_opt  = printer_cfg.option<ConfigOptionString>("ixex_tool_layout");
+
+    int n_cols  = tpg_opt    ? std::max(1, tpg_opt->value)    : 2;
+    int n_rows  = gantry_opt ? std::max(1, gantry_opt->value) : 1;
+
+    // Layout: which corner is T0? 0=front-left, 1=front-right, 2=rear-left, 3=rear-right
+    // flip_x: col 0 is right(max-X); flip_y: row 0 is rear(max-Y)
+    std::string layout_str = layout_opt ? layout_opt->value : "front-left";
+    bool flip_x = (layout_str == "front-right" || layout_str == "rear-right");
+    bool flip_y = (layout_str == "rear-left"   || layout_str == "rear-right");
+
+    // Convert tool index to physical (col=X-index, row=Y-index), col/row 0 = min-X/min-Y
+    auto tool_to_phys = [&](int idx) -> std::pair<int,int> {
+        int raw_col = idx % n_cols, raw_row = idx / n_cols;
+        return { flip_x ? (n_cols - 1 - raw_col) : raw_col,
+                 flip_y ? (n_rows - 1 - raw_row) : raw_row };
+    };
+
+    int pri_col = 0, pri_row = 0;
+
+    if (n_cols == 1 && n_rows == 1)
+        return; // nothing to dim with a single zone
+
+    // Look up secondary tool indices (active in mode, but NOT the primary tool)
+    auto* names_opt  = printer_cfg.option<ConfigOptionStrings>("ixex_mode_names");
+    auto* tools_opt  = printer_cfg.option<ConfigOptionStrings>("ixex_mode_active_tools");
+    std::string active_tools_str;
+    if (names_opt && tools_opt) {
+        for (size_t i = 0; i < names_opt->values.size(); ++i) {
+            if (names_opt->values[i] == active_mode && i < tools_opt->values.size()) {
+                active_tools_str = tools_opt->values[i];
+                break;
+            }
+        }
+    }
+
+    // Parse "idx:P/C/M" format → map<tool_idx, state>  (1=Primary, 2=Copy, 3=Mirror)
+    // Backwards compat: plain "idx" → Primary
+    std::map<int,int> tool_states;
+    {
+        std::istringstream ss(active_tools_str);
+        std::string token;
+        while (std::getline(ss, token, ',')) {
+            token.erase(std::remove_if(token.begin(), token.end(), ::isspace), token.end());
+            if (token.empty()) continue;
+            try {
+                auto colon = token.find(':');
+                int idx, state = 1;
+                if (colon != std::string::npos) {
+                    idx = std::stoi(token.substr(0, colon));
+                    char role = std::toupper((unsigned char)token[colon + 1]);
+                    if (role == 'C') state = 2;
+                    else if (role == 'M') state = 3;
+                } else {
+                    idx = std::stoi(token);
+                }
+                if (idx >= 0 && idx < n_rows * n_cols)
+                    tool_states[idx] = state;
+            } catch (...) {}
+        }
+    }
+
+    // Identify the Primary tool from the mode definition
+    for (auto& [idx, state] : tool_states) {
+        if (state == 1) { auto [c, r] = tool_to_phys(idx); pri_col = c; pri_row = r; break; }
+    }
+
+    // Separate copy and mirror secondary cells using physical coordinates
+    std::set<std::pair<int,int>> copy_cells, mirror_cells;
+    for (auto& [idx, state] : tool_states) {
+        auto [c, r] = tool_to_phys(idx);
+        if (c == pri_col && r == pri_row) continue; // skip primary
+        if (state == 2) copy_cells.insert({c, r});
+        else if (state == 3) mirror_cells.insert({c, r});
+    }
+
+    // All active secondary cells combined (for separation axis computation)
+    std::set<std::pair<int,int>> all_secondary;
+    for (auto& p : copy_cells)   all_secondary.insert(p);
+    for (auto& p : mirror_cells) all_secondary.insert(p);
+
+    auto bed_ext = get_extents(m_shape);
+    double x_min = bed_ext.min(0), x_max = bed_ext.max(0);
+    double y_min = bed_ext.min(1), y_max = bed_ext.max(1);
+    double zone_w = (x_max - x_min) / n_cols;
+    double zone_h = (y_max - y_min) / n_rows;
+
+    // Separation axes: row-sep = secondaries on a different gantry, col-sep = different column
+    bool has_row_sep = false, has_col_sep = false;
+    for (const auto& [sc, sr] : all_secondary) {
+        if (sr != pri_row) has_row_sep = true;
+        if (sc != pri_col) has_col_sep = true;
+    }
+
+    // Primary zone extent (the clear printable area):
+    //   row-sep only → full bed width × primary row's Y band
+    //   col-sep only → primary col's X band × full bed height
+    //   both         → primary quadrant
+    auto in_primary_zone = [&](int col, int row) {
+        bool row_ok = !has_row_sep || (row == pri_row);
+        bool col_ok = !has_col_sep || (col == pri_col);
+        return row_ok && col_ok;
+    };
+
+    ExPolygon bed_poly;
+    generate_print_polygon(bed_poly);
+
+    // Build a clipped filled GLModel for an expanded zone rect and push into a vector.
+    auto push_zone_fill = [&](std::vector<GLModel>& vec, double cx0, double cx1, double cy0, double cy1) {
+        ExPolygon cell;
+        cell.contour.append({ scale_(cx0), scale_(cy0) });
+        cell.contour.append({ scale_(cx1), scale_(cy0) });
+        cell.contour.append({ scale_(cx1), scale_(cy1) });
+        cell.contour.append({ scale_(cx0), scale_(cy1) });
+        ExPolygons clipped = intersection_ex({ cell }, { bed_poly });
+        if (!clipped.empty()) {
+            GLModel m;
+            if (init_model_from_poly(m, clipped.front(), GROUND_Z))
+                vec.push_back(std::move(m));
+        }
+    };
+
+    // Build expanded zone rects for a set of cells.
+    // When secondaries share only a row difference (same column as primary) → expand to full X width.
+    // When secondaries share only a column difference → expand to full Y height.
+    // When both axes differ → per-quadrant.
+    struct BoxRect { double x0, x1, y0, y1; };
+    auto make_boxes = [&](const std::set<std::pair<int,int>>& cells) -> std::vector<BoxRect> {
+        std::vector<BoxRect> boxes;
+        if (cells.empty()) return boxes;
+        if (has_row_sep && !has_col_sep) {
+            std::set<int> rows; for (auto& [c,r] : cells) rows.insert(r);
+            for (int sr : rows)
+                boxes.push_back({x_min, x_max, y_min + sr*zone_h, y_min + (sr+1)*zone_h});
+        } else if (has_col_sep && !has_row_sep) {
+            std::set<int> cols; for (auto& [c,r] : cells) cols.insert(c);
+            for (int sc : cols)
+                boxes.push_back({x_min + sc*zone_w, x_min + (sc+1)*zone_w, y_min, y_max});
+        } else {
+            for (auto& [sc,sr] : cells)
+                boxes.push_back({x_min + sc*zone_w, x_min + (sc+1)*zone_w,
+                                 y_min + sr*zone_h,  y_min + (sr+1)*zone_h});
+        }
+        return boxes;
+    };
+
+    // Build fills for copy and mirror zones using expanded boxes (inactive cells not rendered).
+    auto push_expanded_fills = [&](std::vector<GLModel>& vec, const std::set<std::pair<int,int>>& cells) {
+        for (const auto& b : make_boxes(cells))
+            push_zone_fill(vec, b.x0, b.x1, b.y0, b.y1);
+    };
+    push_expanded_fills(m_ixex_copy_zones,   copy_cells);
+    push_expanded_fills(m_ixex_mirror_zones, mirror_cells);
+
+
+    // --- Secondary zone blocking ---
+    // Collect the expanded bounding boxes for all secondary (copy+mirror) zones.
+    // check_outside() uses these to prevent objects being placed outside the primary zone.
+    for (const auto& b : make_boxes(copy_cells))
+        m_ixex_secondary_zone_boxes.push_back(
+            BoundingBoxf3(Vec3d(b.x0, b.y0, -1.0), Vec3d(b.x1, b.y1, 1e4)));
+    for (const auto& b : make_boxes(mirror_cells))
+        m_ixex_secondary_zone_boxes.push_back(
+            BoundingBoxf3(Vec3d(b.x0, b.y0, -1.0), Vec3d(b.x1, b.y1, 1e4)));
+
+    // --- Carriage collision danger strips ---
+    // Only add strips at boundaries of the PRIMARY zone — objects are only placed in the
+    // primary zone, so secondary-to-secondary boundaries have no relevance.
+    //
+    // Strip width is the literal nozzle clearance value on the primary side only:
+    //   right X boundary: [bnd_x - nozzle_clearance_x, bnd_x]
+    //   left  X boundary: [bnd_x, bnd_x + nozzle_clearance_x]
+    //   top   Y boundary: [bnd_y - nozzle_clearance_y, bnd_y]
+    //   bottom Y boundary:[bnd_y, bnd_y + nozzle_clearance_y]
+    //
+    // Strip length matches the primary zone extent (same expansion logic as make_boxes):
+    //   !has_row_sep → full bed height;  has_row_sep → primary row only
+    //   !has_col_sep → full bed width;   has_col_sep → primary column only
+
+    auto* cw_opt  = printer_cfg.option<ConfigOptionFloat>("ixex_nozzle_clearance_x");
+    auto* ch_opt  = printer_cfg.option<ConfigOptionFloat>("ixex_nozzle_clearance_y");
+    auto* mgn_opt = printer_cfg.option<ConfigOptionFloat>("ixex_carriage_margin");
+    double carriage_w = cw_opt  ? cw_opt->value  : 0.0;
+    double carriage_h = ch_opt  ? ch_opt->value  : 0.0;
+    double margin     = mgn_opt ? mgn_opt->value : 0.0;
+
+    // Helper: build a filled GLModel polygon and push into margin overlay (advisory, non-blocking)
+    auto add_margin_fill = [&](double sx0, double sx1, double sy0, double sy1) {
+        ExPolygon cell;
+        cell.contour.append({ scale_(sx0), scale_(sy0) });
+        cell.contour.append({ scale_(sx1), scale_(sy0) });
+        cell.contour.append({ scale_(sx1), scale_(sy1) });
+        cell.contour.append({ scale_(sx0), scale_(sy1) });
+        ExPolygons clipped = intersection_ex({ cell }, { bed_poly });
+        if (!clipped.empty()) {
+            GLModel m;
+            if (init_model_from_poly(m, clipped.front(), GROUND_Z))
+                m_ixex_margin_overlay.push_back(std::move(m));
+        }
+    };
+
+    // Primary zone extent — mirrors in_primary_zone / make_boxes expansion logic
+    double pz_x0 = has_col_sep ? x_min + pri_col       * zone_w : x_min;
+    double pz_x1 = has_col_sep ? x_min + (pri_col + 1) * zone_w : x_max;
+    double pz_y0 = has_row_sep ? y_min + pri_row        * zone_h : y_min;
+    double pz_y1 = has_row_sep ? y_min + (pri_row + 1)  * zone_h : y_max;
+    m_ixex_primary_zone_box = BoundingBoxf(Vec2d(pz_x0, pz_y0), Vec2d(pz_x1, pz_y1));
+
+    // Helper: build a BoundingBoxf3 strip, clip to bed, add to members
+    auto add_strip = [&](double sx0, double sx1, double sy0, double sy1) {
+        BoundingBoxf3 box;
+        box.min = Vec3d(sx0, sy0, -1.0);
+        box.max = Vec3d(sx1, sy1,  1e4);
+        m_ixex_collision_zones.push_back(box);
+
+        ExPolygon cell;
+        cell.contour.append({ scale_(sx0), scale_(sy0) });
+        cell.contour.append({ scale_(sx1), scale_(sy0) });
+        cell.contour.append({ scale_(sx1), scale_(sy1) });
+        cell.contour.append({ scale_(sx0), scale_(sy1) });
+        ExPolygons clipped = intersection_ex({ cell }, { bed_poly });
+        if (!clipped.empty()) {
+            GLModel m;
+            if (init_model_from_poly(m, clipped.front(), GROUND_Z))
+                m_ixex_collision_overlay.push_back(std::move(m));
+        }
+    };
+
+    // Determine which directions have mirror secondaries adjacent to the primary.
+    // Only mirror tools can cause carriage collisions — they move toward each other.
+    // Copy tools always move in the same direction, so no collision strip is needed.
+    bool has_right_sec = false, has_left_sec  = false;
+    bool has_top_sec   = false, has_bottom_sec = false;
+    for (auto& [idx, state] : tool_states) {
+        if (state != 3) continue; // only mirror tools (state==3) require collision strips
+        auto [c, r] = tool_to_phys(idx);
+        // X-boundary strips: any mirror in an adjacent column can cause an X collision.
+        if (c == pri_col + 1) has_right_sec  = true;
+        if (c == pri_col - 1) has_left_sec   = true;
+        // Y-boundary strips: only a mirror DIRECTLY above/below (same column) causes a Y collision.
+        // A mirror in a different column that happens to be in an adjacent row is only an X risk.
+        if (r == pri_row + 1 && c == pri_col) has_top_sec    = true;
+        if (r == pri_row - 1 && c == pri_col) has_bottom_sec = true;
+    }
+
+    // X-axis boundaries (vertical strips, width = nozzle_clearance_x on primary side)
+    if (carriage_w > 0.0) {
+        if (has_right_sec) {
+            double bnd_x = x_min + (pri_col + 1) * zone_w;
+            double strip_inner = bnd_x - carriage_w;
+            add_strip(strip_inner, bnd_x, pz_y0, pz_y1);
+            if (margin > 0.0)
+                add_margin_fill(strip_inner - margin, strip_inner, pz_y0, pz_y1);
+        }
+        if (has_left_sec) {
+            double bnd_x = x_min + pri_col * zone_w;
+            double strip_inner = bnd_x + carriage_w;
+            add_strip(bnd_x, strip_inner, pz_y0, pz_y1);
+            if (margin > 0.0)
+                add_margin_fill(strip_inner, strip_inner + margin, pz_y0, pz_y1);
+        }
+    }
+
+    // Y-axis boundaries (horizontal strips, width = nozzle_clearance_y on primary side)
+    if (carriage_h > 0.0) {
+        if (has_top_sec) {
+            double bnd_y = y_min + (pri_row + 1) * zone_h;
+            double strip_inner = bnd_y - carriage_h;
+            add_strip(pz_x0, pz_x1, strip_inner, bnd_y);
+            if (margin > 0.0)
+                add_margin_fill(pz_x0, pz_x1, strip_inner - margin, strip_inner);
+        }
+        if (has_bottom_sec) {
+            double bnd_y = y_min + pri_row * zone_h;
+            double strip_inner = bnd_y + carriage_h;
+            add_strip(pz_x0, pz_x1, bnd_y, strip_inner);
+            if (margin > 0.0)
+                add_margin_fill(pz_x0, pz_x1, strip_inner, strip_inner + margin);
+        }
+    }
+}
+
+// Build a cache key from the current iXex config options, or "" if iXex is off.
+// Reads per-plate mode from m_config first, falling back to the process preset.
+std::string PartPlate::build_ixex_cache_key() const
+{
+    if (!wxGetApp().preset_bundle)
+        return "";
+    const DynamicPrintConfig& printer_cfg = wxGetApp().preset_bundle->printers.get_edited_preset().config;
+    auto* is_ixex_opt = printer_cfg.option<ConfigOptionBool>("is_ixex");
+    if (!is_ixex_opt || !is_ixex_opt->value)
+        return "";
+    // Per-plate mode takes priority over process preset.
+    std::string active_mode = get_ixex_mode();
+    if (active_mode == "primary") {
+        const DynamicPrintConfig& process_cfg = wxGetApp().preset_bundle->prints.get_edited_preset().config;
+        auto* mode_opt = process_cfg.option<ConfigOptionString>("ixex_parallel_mode");
+        if (mode_opt && !mode_opt->value.empty())
+            active_mode = mode_opt->value;
+    }
+    auto* n_col_opt = printer_cfg.option<ConfigOptionInt>("ixex_tools_per_gantry");
+    auto* n_row_opt = printer_cfg.option<ConfigOptionInt>("ixex_gantry_count");
+    auto* cw_opt    = printer_cfg.option<ConfigOptionFloat>("ixex_nozzle_clearance_x");
+    auto* ch_opt    = printer_cfg.option<ConfigOptionFloat>("ixex_nozzle_clearance_y");
+    auto* mgn_opt   = printer_cfg.option<ConfigOptionFloat>("ixex_carriage_margin");
+    return active_mode
+         + "|" + std::to_string(n_col_opt ? n_col_opt->value : 2)
+         + "x" + std::to_string(n_row_opt ? n_row_opt->value : 1)
+         + "|cw" + std::to_string(cw_opt ? (int)cw_opt->value : 0)
+         + "|ch" + std::to_string(ch_opt ? (int)ch_opt->value : 0)
+         + "|mg" + std::to_string(mgn_opt ? (int)(mgn_opt->value * 10) : 0);
+}
+
+// Ensure zone geometry (secondary boxes, collision strips, visual meshes) is up to date.
+// Called before any collision check AND before rendering so both paths share the same data.
+void PartPlate::ensure_ixex_zones()
+{
+    std::string cache_key = build_ixex_cache_key();
+    if (cache_key != m_ixex_zones_mode_cache) {
+        m_ixex_zones_mode_cache = cache_key;
+        calc_ixex_zones();
+    }
+}
+
+bool PartPlate::has_ixex_placement_violations()
+{
+    ensure_ixex_zones();
+    if (m_ixex_secondary_zone_boxes.empty() && m_ixex_collision_zones.empty())
+        return false;
+    for (const auto& pr : obj_to_instance_set) {
+        int obj_id = pr.first;
+        int instance_id = pr.second;
+        if (!valid_instance(obj_id, instance_id))
+            continue;
+        ModelInstance* instance = m_model->objects[obj_id]->instances[instance_id];
+        Polygon hull = instance->convex_hull_2d();
+        if (hull.points.empty())
+            continue;
+        for (const auto& box : m_ixex_secondary_zone_boxes) {
+            if (!intersection({box.polygon(true)}, {hull}).empty())
+                return true;
+        }
+        for (const auto& strip : m_ixex_collision_zones) {
+            if (!intersection({strip.polygon(true)}, {hull}).empty())
+                return true;
+        }
+    }
+    return false;
+}
+
+void PartPlate::render_ixex_zones(bool force_default_color)
+{
+    if (force_default_color)
+        return;
+
+    ensure_ixex_zones();
+
+    // Read visualization theme from printer config.
+    struct IXexTheme {
+        ColorRGBA copy;     // secondary copy zone fill
+        ColorRGBA mirror;   // secondary mirror zone fill
+        ColorRGBA danger;   // blocking collision strip
+        ColorRGBA margin;   // advisory safety margin
+    };
+
+    // Standard (Okabe-Ito orange + sky blue)
+    static const IXexTheme k_standard = {
+        { 0.337f, 0.706f, 0.914f, 0.45f },   // copy   — sky blue  #56B4E9
+        { 0.902f, 0.624f, 0.000f, 0.45f },   // mirror — orange    #E69F00
+        { 0.850f, 0.100f, 0.100f, 0.55f },   // danger — red
+        { 0.300f, 0.900f, 0.200f, 0.40f },   // margin — lime green
+    };
+    // Deuteranopia / Protanopia: avoids red-green confusion.
+    // Danger strip uses strong blue-violet (red invisible to protanopes).
+    static const IXexTheme k_deuteranopia = {
+        { 0.000f, 0.447f, 0.698f, 0.50f },   // copy   — blue       #0072B2
+        { 0.941f, 0.894f, 0.259f, 0.50f },   // mirror — yellow     #F0E442
+        { 0.200f, 0.100f, 0.800f, 0.65f },   // danger — blue-violet (red not visible)
+        { 0.800f, 0.475f, 0.655f, 0.45f },   // margin — reddish purple #CC79A7
+    };
+    // Tritanopia: avoids blue-yellow confusion.
+    // Copy uses vermilion, mirror uses reddish-purple, margin uses teal.
+    static const IXexTheme k_tritanopia = {
+        { 0.835f, 0.369f, 0.000f, 0.50f },   // copy   — vermilion  #D55E00
+        { 0.800f, 0.475f, 0.655f, 0.50f },   // mirror — reddish purple #CC79A7
+        { 0.850f, 0.100f, 0.100f, 0.55f },   // danger — red (visible to tritanopes)
+        { 0.000f, 0.700f, 0.600f, 0.45f },   // margin — teal
+    };
+    // High contrast: saturated, higher alpha for low-vision users.
+    static const IXexTheme k_high_contrast = {
+        { 0.000f, 0.600f, 1.000f, 0.65f },   // copy   — vivid blue
+        { 1.000f, 0.600f, 0.000f, 0.65f },   // mirror — vivid orange
+        { 1.000f, 0.000f, 0.000f, 0.75f },   // danger — full red
+        { 0.000f, 1.000f, 0.200f, 0.60f },   // margin — bright green
+    };
+
+    const IXexTheme* theme = &k_standard;
+    if (wxGetApp().preset_bundle) {
+        const DynamicPrintConfig& pcfg = wxGetApp().preset_bundle->printers.get_edited_preset().config;
+        if (auto* t = pcfg.option<ConfigOptionString>("ixex_viz_theme")) {
+            if      (t->value == "deuteranopia")  theme = &k_deuteranopia;
+            else if (t->value == "tritanopia")    theme = &k_tritanopia;
+            else if (t->value == "high_contrast") theme = &k_high_contrast;
+        }
+    }
+
+    // Both fills and border lines use the flat shader already active from render().
+    glsafe(::glDepthMask(GL_FALSE));
+
+    if (!m_ixex_copy_zones.empty())
+        for (GLModel& z : m_ixex_copy_zones)
+            if (z.is_initialized()) { z.set_color(theme->copy); z.render(); }
+
+    if (!m_ixex_mirror_zones.empty())
+        for (GLModel& z : m_ixex_mirror_zones)
+            if (z.is_initialized()) { z.set_color(theme->mirror); z.render(); }
+
+    glsafe(::glDepthMask(GL_TRUE));
+
+
+    if (!m_ixex_collision_overlay.empty()) {
+        glsafe(::glDepthMask(GL_FALSE));
+        for (GLModel& s : m_ixex_collision_overlay)
+            if (s.is_initialized()) { s.set_color(theme->danger); s.render(); }
+        glsafe(::glDepthMask(GL_TRUE));
+    }
+
+    if (!m_ixex_margin_overlay.empty()) {
+        glsafe(::glDepthMask(GL_FALSE));
+        for (GLModel& b : m_ixex_margin_overlay)
+            if (b.is_initialized()) { b.set_color(theme->margin); b.render(); }
+        glsafe(::glDepthMask(GL_TRUE));
+    }
 }
 
 void PartPlate::calc_triangles_from_polygon(const ExPolygon &poly, GLModel &render_model){
@@ -1182,6 +1683,20 @@ void PartPlate::render_icons(bool bottom, bool only_name, int hover_id)
             } else
                 render_icon_texture(m_move_front_icon.model, m_partplate_list->m_move_front_texture);
 
+            // iXex mode icon — only when is_ixex is active
+            {
+                PresetBundle* pb = wxGetApp().preset_bundle;
+                auto* is_ixex_opt = pb ? pb->printers.get_edited_preset().config.option<ConfigOptionBool>("is_ixex") : nullptr;
+                if (is_ixex_opt && is_ixex_opt->value) {
+                    if (hover_id == (int)PLATE_IXEX_MODE_ID) {
+                        render_icon_texture(m_ixex_mode_icon.model, m_partplate_list->m_ixex_mode_hovered_texture);
+                        std::string cur = get_ixex_mode();
+                        show_tooltip(_u8L("iXex mode: ") + cur + _u8L(" (left-click to cycle, right-click for menu)"));
+                    } else {
+                        render_icon_texture(m_ixex_mode_icon.model, m_partplate_list->m_ixex_mode_texture);
+                    }
+                }
+            }
 
 			if (m_partplate_list->render_plate_settings) {
 				bool has_plate_settings = get_bed_type() != BedType::btDefault || get_print_seq() != PrintSequence::ByDefault || !get_first_layer_print_sequence().empty() || !get_other_layers_print_sequence().empty() || has_spiral_mode_config();
@@ -1491,6 +2006,13 @@ void PartPlate::register_raycasters_for_picking(GLCanvas3D &canvas)
     bool dual_bbl = (preset && preset->is_bbl_vendor() && preset->get_printer_extruder_count() == 2);
     if (dual_bbl)
         register_model_for_picking(canvas, m_plate_filament_map_icon, picking_id_component(PLATE_FILAMENT_MAP_ID));
+
+    // Register iXex mode icon only when iXex is active on the current printer preset.
+    if (preset) {
+        auto* is_ixex_opt = preset->printers.get_edited_preset().config.option<ConfigOptionBool>("is_ixex");
+        if (is_ixex_opt && is_ixex_opt->value)
+            register_model_for_picking(canvas, m_ixex_mode_icon, picking_id_component(PLATE_IXEX_MODE_ID));
+    }
 }
 
 int PartPlate::picking_id_component(int idx) const
@@ -2502,6 +3024,9 @@ bool PartPlate::contain_instance_totally(int obj_id, int instance_id) const
 //check whether instance is outside the plate or not
 bool PartPlate::check_outside(int obj_id, int instance_id, BoundingBoxf3* bounding_box)
 {
+	// Ensure iXex zone geometry is current before any placement check.
+	ensure_ixex_zones();
+
 	bool outside = true;
 
 	ModelObject* object = m_model->objects[obj_id];
@@ -2544,6 +3069,32 @@ bool PartPlate::check_outside(int obj_id, int instance_id, BoundingBoxf3* boundi
 		else
 			outside = false;
 	}
+
+    // iXex placement check (prepare-mode bounding-box test).
+    // Block objects that overlap secondary (copy/mirror) zones or the carriage
+    // danger strip at the primary zone boundary.  Reuses the existing
+    // outside=true → instance_outside_set → update_states() → blocks slicing path.
+    if (!outside && (!m_ixex_secondary_zone_boxes.empty() || !m_ixex_collision_zones.empty())) {
+        Polygon obj_hull = instance->convex_hull_2d(); // scaled Clipper coords
+        // 1. Object must not touch any secondary zone.
+        for (const auto& box : m_ixex_secondary_zone_boxes) {
+            Polygon p = box.polygon(true);
+            if (!intersection({ p }, { obj_hull }).empty()) {
+                outside = true;
+                break;
+            }
+        }
+        // 2. Object must not enter the carriage danger strip inside the primary zone.
+        if (!outside) {
+            for (const auto& strip : m_ixex_collision_zones) {
+                Polygon strip_poly = strip.polygon(true);
+                if (!intersection({ strip_poly }, { obj_hull }).empty()) {
+                    outside = true;
+                    break;
+                }
+            }
+        }
+    }
 
 	return outside;
 }
@@ -3133,6 +3684,8 @@ bool PartPlate::set_shape(const Pointfs& shape, const Pointfs& exclude_areas, co
 
 			const BoundingBox& pp_bbox = poly.contour.bounding_box();
 			calc_gridlines(poly, pp_bbox);
+			m_ixex_zones_mode_cache = "\x01"; // force rebuild on next render
+			calc_ixex_zones();
 
 			calc_vertex_for_icons(0, m_del_icon);
 			calc_vertex_for_icons(1, m_orient_icon);
@@ -3145,6 +3698,11 @@ bool PartPlate::set_shape(const Pointfs& shape, const Pointfs& exclude_areas, co
 			dual_bbl = (preset->is_bbl_vendor() && preset->get_printer_extruder_count() == 2);
 			calc_vertex_for_icons(dual_bbl ? 5 : 6, m_plate_filament_map_icon);
 			calc_vertex_for_icons(dual_bbl ? 6 : 5, m_move_front_icon);
+			{
+				auto* is_ixex_opt = preset->printers.get_edited_preset().config.option<ConfigOptionBool>("is_ixex");
+				if (is_ixex_opt && is_ixex_opt->value)
+					calc_vertex_for_icons(dual_bbl ? 7 : 6, m_ixex_mode_icon);
+			}
 
 			calc_vertex_for_number(0, false, m_plate_idx_icon);
 			// calc vertex for plate name
@@ -3237,6 +3795,7 @@ void PartPlate::render(const Transform3d& view_matrix, const Transform3d& projec
             render_background(force_background_color);
 
             render_exclude_area(force_background_color);
+            render_ixex_zones(force_background_color);
             if(m_selected && wxGetApp().plater()->get_enable_wrapping_detection()){
                 if(!m_wrapping_detection_triangles.is_initialized()){
                     auto points = get_plate_wrapping_detection_area();
@@ -4013,6 +4572,20 @@ void PartPlateList::generate_icon_textures()
 		}
 	}
 
+    // iXex mode icon textures (fall back gracefully if SVG not present yet)
+    {
+        file_name = path + (m_is_dark ? "plate_ixex_mode_dark.svg" : "plate_ixex_mode.svg");
+        if (!m_ixex_mode_texture.load_from_svg_file(file_name, true, false, false, icon_size)) {
+            BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << boost::format(":load file %1% failed (iXex mode icon)") % file_name;
+        }
+    }
+    {
+        file_name = path + (m_is_dark ? "plate_ixex_mode_hover_dark.svg" : "plate_ixex_mode_hover.svg");
+        if (!m_ixex_mode_hovered_texture.load_from_svg_file(file_name, true, false, false, icon_size)) {
+            BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << boost::format(":load file %1% failed (iXex mode hover icon)") % file_name;
+        }
+    }
+
 	std::string text_str = "01";
     // ORCA also scale font size to prevent low res texture
     int size = wxGetApp().em_unit() * PARTPLATE_ICON_SIZE;
@@ -4056,6 +4629,8 @@ void PartPlateList::release_icon_textures()
     m_plate_set_filament_map_hovered_texture.reset();
 	m_plate_name_edit_texture.reset();
 	m_plate_name_edit_hovered_texture.reset();
+    m_ixex_mode_texture.reset();
+    m_ixex_mode_hovered_texture.reset();
 	for (int i = 0;i < MAX_PLATE_COUNT; i++) {
 		m_idx_textures[i].reset();
 	}
